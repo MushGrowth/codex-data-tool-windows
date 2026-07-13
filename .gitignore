@@ -1,0 +1,47 @@
+# Local Codex and agent state
+.codex/
+.agents/
+
+# Runtime configuration (may contain absolute paths and user names)
+codex_*_config*.json
+
+# Reports and generated data (may contain project and session paths)
+cross_machine_restore_reports/
+migration_reports/
+reports/
+backups/
+*.log
+*.csv
+
+# Backup packages and user data
+manifest.json
+*.zip
+*.7z
+*.tar
+*.gz
+*.sqlite
+*.sqlite-*
+*.db
+*.jsonl
+*.pem
+*.key
+
+# Build output and executables are published as GitHub Release assets
+build/
+dist/
+release/
+*.exe
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+venv/
+
+# Editors and operating system
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
