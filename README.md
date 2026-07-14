@@ -17,7 +17,9 @@
    - 把另一台 Windows 电脑生成的备份映射到当前 Windows 用户。
    - 普通项目文件按版本比较；较新的本机文件不会被旧备份覆盖。
    - Codex 会话按稳定会话 ID 和内容追加关系合并，而不是仅比较修改时间。
-   - 对 `state_*.sqlite` 中的会话索引进行受保护的合并和路径重写。
+   - 同步修正 SQLite、会话 JSONL 元数据和 Codex 项目登记，避免项目存在但侧栏没有会话。
+   - 会话若从临时工作区开始，会根据实际项目文件路径进行高置信度归属；项目改名后也能关联到现存目录。
+   - guardian 审批记录保留在底层，但不会作为普通项目会话计入界面汇总。
 
 本项目仅支持 **Windows 10/11 x64**，不提供其他操作系统版本。
 
@@ -33,6 +35,7 @@
 - 异机还原默认启用 Dry Run，只生成计划和报告，不写入文件。
 - 覆盖普通文件前可保存本机旧版本。
 - 会话文件或会话索引合并失败时会回滚本次会话写入。
+- 项目登记采用白名单字段合并，不会用另一台电脑的完整界面状态覆盖本机状态。
 - 数据库表结构不兼容时安全停止，不猜测未知字段。
 
 ## 隐私警告
@@ -86,7 +89,7 @@ python .\codex_migration_tool.py
 
 ## 第一次使用：创建完整备份
 
-1. 完全退出 Codex。若任务管理器仍有 `Codex.exe`，等待其结束。
+1. 完全退出 Codex。若任务管理器仍有 `ChatGPT.exe`、`Codex.exe` 或 `codex-code-mode-host.exe`，等待其结束。
 2. 启动程序并选择 **备份 / 一键还原**。
 3. 在 Backup 页检查自动识别的项目：
    - `%USERPROFILE%\.codex`
@@ -146,7 +149,7 @@ codex-full-backup-YYYYMMDD-HHMMSS\
 7. 保持 **Dry Run**，先执行预演。
 8. 检查界面中的项目—会话对账表、日志和 `cross_machine_restore_reports`。
 9. 确认结果后，完全退出 Codex，关闭 Dry Run，再正式执行。
-10. 完成后启动 Codex；如项目路径发生变化，在 Codex 中重新打开本机项目目录。
+10. 完成后启动 Codex。工具会合并项目登记并把会话归入映射后的本机项目；通常不需要逐个重新添加项目。
 
 正式执行成功后，表头会从“待还原文件、待合并会话”自动变成“已还原文件、已合并会话”。两个功能页都可以返回主界面；任务运行期间返回按钮会暂时禁用。
 
@@ -176,7 +179,15 @@ codex-full-backup-YYYYMMDD-HHMMSS\
 | 备份会话是本机会话的完整前缀 | 本机版本更新，保留本机 |
 | 同一会话 ID 但双方分叉 | 不自动覆盖；保留本机，并保存备份分支等待人工确认 |
 
-会话通过 SQLite `threads.cwd` 关联到映射后的项目路径。正式执行时会更新本机 `state_*.sqlite` 中兼容的 `threads` 索引，并把 `cwd` 和 `rollout_path` 重写为本机目标路径。JSONL 内的历史记录保持不变。
+会话优先通过 SQLite `threads.cwd` 关联项目。若会话最初创建在临时工作区，或项目后来改名，工具会扫描会话中的实际工作目录和文件路径，只在“候选项目至少出现 3 次，且证据明显领先其他项目”时自动归属；证据不足则继续标记为“未关联项目”，不会猜测。
+
+正式执行会同步完成三项更新：
+
+- 更新兼容的 `state_*.sqlite` 会话索引，并保留本机已修改的会话标题；
+- 只改写 JSONL 首行 `session_meta.payload.cwd`，其余对话正文保持原样；
+- 白名单合并 `.codex-global-state.json` 中的项目列表、排序和固定项目，不覆盖提示历史等其他本机状态。
+
+Codex 必须完全退出。新版会同时检测桌面应用实际使用的 `ChatGPT.exe` 以及 Codex 后台进程，发现仍在运行会停止正式合并。
 
 ## 报告说明
 
@@ -249,6 +260,7 @@ codex_cross_machine_restore.py  # 异机文件对账和界面
 codex_session_reconcile.py      # 会话及 SQLite 索引合并
 windows_paths.py                # Windows 路径映射工具
 localization.py                 # 中英文界面文本
+tests/                          # 会话归属、状态合并和完整恢复测试
 CodexDataTool.spec              # PyInstaller 构建配置
 build_windows.ps1               # Windows 构建脚本
 run_windows.bat                 # 源码启动脚本
@@ -259,6 +271,7 @@ run_windows.bat                 # 源码启动脚本
 提交前至少执行：
 
 ```powershell
+python -m unittest discover -s .\tests -v
 python -m py_compile .\windows_paths.py .\codex_backup_restore_tool.py .\codex_session_reconcile.py .\codex_cross_machine_restore.py .\codex_migration_tool.py .\localization.py
 .\build_windows.ps1
 ```
@@ -271,6 +284,7 @@ python -m py_compile .\windows_paths.py .\codex_backup_restore_tool.py .\codex_s
 - 不是实时同步工具，不会连接远程电脑；备份目录需要先复制到本机可访问位置。
 - 依赖 Codex 当前内部文件和 SQLite 结构；结构变化时工具会停止相关合并。
 - 未提供自动解决分叉会话的策略。
+- 会话内容推断只处理高置信度归属；同时频繁操作多个项目且没有明确工作目录的会话可能仍需人工核对。
 - EXE 当前未进行商业代码签名。
 - 工具无法保证恢复正在写入或已损坏的源文件。
 

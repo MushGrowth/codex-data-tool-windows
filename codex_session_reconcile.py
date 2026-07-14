@@ -1,4 +1,5 @@
 import csv
+import io
 import json
 import os
 import re
@@ -8,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -27,6 +28,9 @@ SESSION_ID_RE = re.compile(
 )
 STATE_DB_RE = re.compile(r"^state_(\d+)\.sqlite$")
 SESSION_ROOTS = {"sessions", "archived_sessions"}
+GLOBAL_STATE_NAMES = {".codex-global-state.json", ".codex-global-state.json.bak"}
+UNASSOCIATED_PROJECT = "(未关联项目)"
+CODEX_PROCESS_NAMES = {"chatgpt.exe", "codex.exe", "codex-code-mode-host.exe"}
 
 
 @dataclass
@@ -38,6 +42,8 @@ class SessionRecord:
     project_path: str
     updated_at_ms: int
     db_row: dict | None
+    association_reason: str
+    visible: bool
 
 
 @dataclass
@@ -52,6 +58,8 @@ class SessionDecision:
     local_size: int
     backup_updated_at_ms: int
     local_updated_at_ms: int
+    association_reason: str
+    visible: bool
 
 
 def _thread_id_from_name(name):
@@ -72,14 +80,18 @@ def is_managed_codex_member(mapping, info):
         return True
     if len(relative.parts) == 1:
         name = relative.name.lower()
-        return bool(STATE_DB_RE.fullmatch(name) or re.fullmatch(r"state_\d+\.sqlite-(wal|shm)", name))
+        return bool(
+            STATE_DB_RE.fullmatch(name)
+            or re.fullmatch(r"state_\d+\.sqlite-(wal|shm)", name)
+            or name in GLOBAL_STATE_NAMES
+        )
     return False
 
 
 def codex_process_running():
     try:
         result = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq Codex.exe", "/FO", "CSV", "/NH"],
+            ["tasklist", "/FO", "CSV", "/NH"],
             capture_output=True,
             text=True,
             errors="replace",
@@ -87,7 +99,8 @@ def codex_process_running():
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         for line in result.stdout.splitlines():
-            if line.strip().lower().startswith('"codex.exe"'):
+            match = re.match(r'^"([^"]+)"', line.strip())
+            if match and match.group(1).casefold() in CODEX_PROCESS_NAMES:
                 return True
     except Exception:
         pass
@@ -123,6 +136,11 @@ class ProjectSessionReconciler:
         self.local_rows = {}
         self.backup_db_member = ""
         self.local_db_path = None
+        self.backup_global_state = {}
+        self.local_global_state = {}
+        self.local_global_state_path = self.codex_root / ".codex-global-state.json"
+        self.project_candidates = {}
+        self.project_search_paths = defaultdict(set)
         self.summary = {
             "restore_session_missing": 0,
             "restore_session_backup_append": 0,
@@ -133,6 +151,9 @@ class ProjectSessionReconciler:
             "session_error": 0,
             "session_db_rows_merged": 0,
             "session_db_status": "not_run",
+            "session_project_inferred": 0,
+            "project_registrations_merged": 0,
+            "guardian_sessions_ignored": 0,
         }
 
     def check_cancelled(self):
@@ -146,7 +167,7 @@ class ProjectSessionReconciler:
     def map_project_path(self, value):
         raw = strip_windows_extended_prefix(value)
         if not raw:
-            return "(未关联项目)"
+            return UNASSOCIATED_PROJECT
         for mapping in sorted(
             self.mappings,
             key=lambda item: len(external_path_key(item.source_path)),
@@ -162,6 +183,191 @@ class ProjectSessionReconciler:
             if relative is not None:
                 return str(Path.home().joinpath(*relative))
         return raw
+
+    @staticmethod
+    def _is_guardian_row(row):
+        if not row:
+            return False
+        source = str(row.get("source") or "").casefold()
+        first_message = str(row.get("first_user_message") or "").casefold()
+        title = str(row.get("title") or "").casefold()
+        return (
+            "guardian" in source
+            or ("approval request" in first_message and "assessing" in first_message)
+            or ("approval request" in title and "assessing" in title)
+        )
+
+    @staticmethod
+    def _iter_strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from ProjectSessionReconciler._iter_strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from ProjectSessionReconciler._iter_strings(item)
+
+    @staticmethod
+    def _normalized_embedded_text(value):
+        text = str(value or "").replace("/", "\\")
+        while "\\\\" in text:
+            text = text.replace("\\\\", "\\")
+        return strip_windows_extended_prefix(text).casefold()
+
+    @staticmethod
+    def _count_path_occurrences(text, search_path):
+        needle = ProjectSessionReconciler._normalized_embedded_text(search_path)
+        if not needle:
+            return 0
+        pattern = re.compile(re.escape(needle) + r"(?=\\|[\s\"'`;,\]\)}]|$)")
+        return len(pattern.findall(text))
+
+    @staticmethod
+    def _find_global_state_member(archive):
+        for info in archive.infolist():
+            path = PurePosixPath(info.filename)
+            if (
+                len(path.parts) == 2
+                and path.parts[0].casefold() == ".codex"
+                and path.name.casefold() == ".codex-global-state.json"
+            ):
+                return info.filename
+        return ""
+
+    @staticmethod
+    def _read_json_file(path):
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _read_backup_global_state(self, archive):
+        member = self._find_global_state_member(archive)
+        if not member:
+            return {}
+        try:
+            return json.loads(archive.read(member).decode("utf-8"))
+        except (KeyError, UnicodeDecodeError, ValueError, TypeError):
+            return {}
+
+    def _project_mappings(self):
+        result = []
+        for mapping in self.mappings:
+            source = strip_windows_extended_prefix(mapping.source_path).replace("/", "\\").casefold()
+            leaf = str(mapping.source_leaf).casefold()
+            if mapping.kind != "directory" or leaf in {".codex", ".ssh"}:
+                continue
+            if "\\appdata\\" in source or source.endswith("\\documents\\codex"):
+                continue
+            result.append(mapping)
+        return result
+
+    def _add_project_candidate(self, target_path, *search_paths):
+        target = str(Path(target_path))
+        key = local_path_key(target)
+        self.project_candidates[key] = target
+        self.project_search_paths[key].add(target)
+        for value in search_paths:
+            if value:
+                self.project_search_paths[key].add(strip_windows_extended_prefix(value))
+
+    def _discover_project_candidates(self):
+        self.project_candidates = {}
+        self.project_search_paths = defaultdict(set)
+        for mapping in self._project_mappings():
+            children = set()
+            archive_path = self.backup_dir / mapping.archive
+            if archive_path.exists():
+                with zipfile.ZipFile(archive_path, "r") as archive:
+                    for info in archive.infolist():
+                        path = PurePosixPath(info.filename.rstrip("/"))
+                        try:
+                            relative = path.relative_to(PurePosixPath(mapping.source_leaf))
+                        except ValueError:
+                            continue
+                        if relative.parts:
+                            children.add(relative.parts[0])
+            target_root = Path(mapping.target_path)
+            if target_root.exists():
+                try:
+                    children.update(path.name for path in target_root.iterdir() if path.is_dir())
+                except OSError:
+                    pass
+            for child in children:
+                self._add_project_candidate(
+                    target_root / child,
+                    str(Path(mapping.source_path) / child),
+                    str(target_root / child),
+                )
+
+        for state, should_map in [
+            (self.backup_global_state, True),
+            (self.local_global_state, False),
+        ]:
+            for key in ("electron-saved-workspace-roots", "project-order", "pinned-project-ids"):
+                for raw in state.get(key, []) if isinstance(state.get(key, []), list) else []:
+                    mapped = self.map_project_path(raw) if should_map else strip_windows_extended_prefix(raw)
+                    mapped_key = local_path_key(mapped)
+                    if mapped_key in self.project_candidates or Path(mapped).is_dir():
+                        self._add_project_candidate(mapped, raw, mapped)
+
+    def _candidate_for_path(self, value):
+        if not value or value == UNASSOCIATED_PROJECT:
+            return ""
+        value_key = local_path_key(value)
+        matches = []
+        for key, project in self.project_candidates.items():
+            if value_key == key or value_key.startswith(key + os.sep):
+                matches.append(project)
+        return max(matches, key=lambda item: len(local_path_key(item)), default="")
+
+    def _infer_project_from_stream(self, stream):
+        counts = Counter()
+        text_stream = io.TextIOWrapper(stream, encoding="utf-8", errors="replace") if not isinstance(stream, io.TextIOBase) else stream
+        try:
+            for line in text_stream:
+                try:
+                    value = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                for text in self._iter_strings(value):
+                    normalized = self._normalized_embedded_text(text)
+                    for key, paths in self.project_search_paths.items():
+                        for search_path in paths:
+                            needle = self._normalized_embedded_text(search_path)
+                            if needle:
+                                counts[key] += self._count_path_occurrences(normalized, needle)
+        finally:
+            if isinstance(text_stream, io.TextIOWrapper):
+                try:
+                    text_stream.detach()
+                except Exception:
+                    pass
+        ranked = counts.most_common(2)
+        if not ranked or ranked[0][1] < 3:
+            return ""
+        best_key, best_count = ranked[0]
+        second_count = ranked[1][1] if len(ranked) > 1 else 0
+        if second_count and best_count < second_count * 3:
+            return ""
+        return self.project_candidates.get(best_key, "")
+
+    def _resolve_project(self, row, stream_factory):
+        mapped = self.map_project_path(row.get("cwd") if row else "")
+        direct = self._candidate_for_path(mapped)
+        if direct:
+            return direct, "database cwd mapped", not self._is_guardian_row(row)
+        inferred = ""
+        if stream_factory:
+            try:
+                with stream_factory() as stream:
+                    inferred = self._infer_project_from_stream(stream)
+            except (OSError, KeyError, RuntimeError, zipfile.BadZipFile):
+                inferred = ""
+        if inferred:
+            return inferred, "session content inferred", not self._is_guardian_row(row)
+        return UNASSOCIATED_PROJECT, "no reliable project association", not self._is_guardian_row(row)
 
     def _find_state_db_member(self, archive):
         candidates = []
@@ -244,14 +450,20 @@ class ProjectSessionReconciler:
                 continue
             relative = str(PurePosixPath(*path.parts[1:]))
             row = self.backup_rows.get(thread_id)
+            project_path, association_reason, visible = self._resolve_project(
+                row,
+                lambda member=info: archive.open(member, "r"),
+            )
             records[thread_id] = SessionRecord(
                 thread_id=thread_id,
                 location=info.filename,
                 relative_path=relative,
                 size=info.file_size,
-                project_path=self.map_project_path(row.get("cwd") if row else ""),
+                project_path=project_path,
                 updated_at_ms=self._updated_at_ms(row),
                 db_row=row,
+                association_reason=association_reason,
+                visible=visible,
             )
         return records
 
@@ -270,14 +482,20 @@ class ProjectSessionReconciler:
                 except OSError:
                     continue
                 row = self.local_rows.get(thread_id)
+                project_path, association_reason, visible = self._resolve_project(
+                    row,
+                    lambda source=path: open(extended_path(source), "rb"),
+                )
                 records[thread_id] = SessionRecord(
                     thread_id=thread_id,
                     location=str(path),
                     relative_path=path.relative_to(self.codex_root).as_posix(),
                     size=size,
-                    project_path=self.map_project_path(row.get("cwd") if row else ""),
+                    project_path=project_path,
                     updated_at_ms=self._updated_at_ms(row),
                     db_row=row,
+                    association_reason=association_reason,
+                    visible=visible,
                 )
         return records
 
@@ -317,6 +535,9 @@ class ProjectSessionReconciler:
                     local_snapshot = Path(temp_dir) / "local-state-snapshot.sqlite"
                     self._snapshot_local_db(local_snapshot)
                     self.local_rows, _ = self._read_threads(local_snapshot)
+                self.backup_global_state = self._read_backup_global_state(archive)
+                self.local_global_state = self._read_json_file(self.local_global_state_path)
+                self._discover_project_candidates()
 
                 backup_sessions = self._backup_sessions(archive)
                 local_sessions = self._local_sessions()
@@ -338,15 +559,26 @@ class ProjectSessionReconciler:
                             action, reason = "keep_session_local_append", "备份会话是本机会话的完整前缀"
                         else:
                             action, reason = "preserve_session_conflict", "同一会话 ID 已产生内容分叉"
-                        project = backup.project_path if action == "restore_session_backup_append" else local.project_path
+                        selected_record = backup if action == "restore_session_backup_append" else local
+                        if selected_record.project_path == UNASSOCIATED_PROJECT:
+                            alternative = local if selected_record is backup else backup
+                            if alternative.project_path != UNASSOCIATED_PROJECT:
+                                selected_record = alternative
+                        project = selected_record.project_path
+                        association_reason = selected_record.association_reason
+                        visible = selected_record.visible
                         target = local.location
                     elif backup:
                         action, reason = "restore_session_missing", "本机不存在此会话 ID"
                         project = backup.project_path
+                        association_reason = backup.association_reason
+                        visible = backup.visible
                         target = str(self.codex_root.joinpath(*PurePosixPath(backup.relative_path).parts))
                     else:
                         action, reason = "keep_session_local_only", "备份中不存在此本机会话 ID"
                         project = local.project_path
+                        association_reason = local.association_reason
+                        visible = local.visible
                         target = local.location
 
                     decision = SessionDecision(
@@ -360,9 +592,15 @@ class ProjectSessionReconciler:
                         local_size=local.size if local else 0,
                         backup_updated_at_ms=backup.updated_at_ms if backup else 0,
                         local_updated_at_ms=local.updated_at_ms if local else 0,
+                        association_reason=association_reason,
+                        visible=visible,
                     )
                     self.decisions.append(decision)
                     self.summary[action] += 1
+                    if visible and association_reason == "session content inferred":
+                        self.summary["session_project_inferred"] += 1
+                    if not visible:
+                        self.summary["guardian_sessions_ignored"] += 1
                     if index % 10 == 0 or index == total:
                         self.progress(index, max(total, 1), f"会话对账 {index}/{total}")
 
@@ -372,6 +610,8 @@ class ProjectSessionReconciler:
     def _build_project_summaries(self):
         grouped = defaultdict(lambda: defaultdict(int))
         for decision in self.decisions:
+            if not decision.visible:
+                continue
             grouped[decision.project_path][decision.action] += 1
         self.project_summaries = []
         for project, counts in sorted(grouped.items(), key=lambda item: item[0].lower()):
@@ -394,7 +634,7 @@ class ProjectSessionReconciler:
         """Attach ordinary project-file decisions to the most specific session project."""
         by_project = {item["project_path"]: item for item in self.project_summaries}
         candidates = sorted(
-            (path for path in by_project if path != "(未关联项目)"),
+            (path for path in by_project if path != UNASSOCIATED_PROJECT),
             key=lambda value: len(local_path_key(value)),
             reverse=True,
         )
@@ -433,6 +673,115 @@ class ProjectSessionReconciler:
         shutil.copy2(extended_path(target), extended_path(destination))
         return destination
 
+    @staticmethod
+    def _rewrite_session_metadata(target, project_path):
+        target = Path(target)
+        if not target.exists() or project_path == UNASSOCIATED_PROJECT:
+            return False
+        temp = target.parent / f".{target.name}.project-metadata-{threading.get_ident()}.tmp"
+        try:
+            with open(extended_path(target), "r", encoding="utf-8", newline="") as source:
+                first = source.readline()
+                if not first:
+                    return False
+                newline = "\r\n" if first.endswith("\r\n") else "\n"
+                value = json.loads(first)
+                if value.get("type") != "session_meta":
+                    return False
+                payload = value.setdefault("payload", {})
+                if local_path_key(strip_windows_extended_prefix(payload.get("cwd", ""))) == local_path_key(
+                    strip_windows_extended_prefix(project_path)
+                ):
+                    return False
+                payload["cwd"] = project_path
+                with open(extended_path(temp), "w", encoding="utf-8", newline="") as output:
+                    output.write(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + newline)
+                    shutil.copyfileobj(source, output)
+            os.replace(extended_path(temp), extended_path(target))
+            return True
+        finally:
+            if os.path.exists(extended_path(temp)):
+                os.unlink(extended_path(temp))
+
+    def _mapped_backup_state_roots(self, key):
+        result = []
+        values = self.backup_global_state.get(key, [])
+        if not isinstance(values, list):
+            return result
+        for raw in values:
+            mapped = self.map_project_path(raw)
+            candidate = self._candidate_for_path(mapped)
+            if candidate and candidate not in result:
+                result.append(candidate)
+        return result
+
+    @staticmethod
+    def _append_unique(values, additions):
+        result = []
+        seen = set()
+        for value in list(values or []) + list(additions or []):
+            text = str(value)
+            key = local_path_key(text)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(text)
+        return result
+
+    def _merge_global_state(self):
+        state_path = self.local_global_state_path
+        existed = state_path.exists()
+        current = self._read_json_file(state_path) if existed else {}
+        session_projects = []
+        associated_ids = set()
+        for decision in self.decisions:
+            if decision.project_path != UNASSOCIATED_PROJECT:
+                associated_ids.add(decision.thread_id)
+            if decision.visible and decision.project_path != UNASSOCIATED_PROJECT:
+                session_projects.append(decision.project_path)
+
+        saved_additions = self._mapped_backup_state_roots("electron-saved-workspace-roots") + session_projects
+        order_additions = self._mapped_backup_state_roots("project-order") + session_projects
+        pinned_additions = self._mapped_backup_state_roots("pinned-project-ids")
+        current["electron-saved-workspace-roots"] = self._append_unique(
+            current.get("electron-saved-workspace-roots", []), saved_additions
+        )
+        current["project-order"] = self._append_unique(current.get("project-order", []), order_additions)
+        if current.get("pinned-project-ids") or pinned_additions:
+            current["pinned-project-ids"] = self._append_unique(
+                current.get("pinned-project-ids", []), pinned_additions
+            )
+        current["projectless-thread-ids"] = [
+            item for item in current.get("projectless-thread-ids", []) if item not in associated_ids
+        ]
+        for key in ("thread-workspace-root-hints", "thread-projectless-output-directories"):
+            mapping = current.get(key)
+            if isinstance(mapping, dict):
+                for thread_id in associated_ids:
+                    mapping.pop(thread_id, None)
+
+        backup_path = self.backup_root / self.run_stamp / "session-index" / ".codex-global-state.json"
+        os.makedirs(extended_path(backup_path.parent), exist_ok=True)
+        if existed:
+            shutil.copy2(extended_path(state_path), extended_path(backup_path))
+        temp = state_path.parent / f".{state_path.name}.merge-{threading.get_ident()}.tmp"
+        try:
+            os.makedirs(extended_path(state_path.parent), exist_ok=True)
+            Path(extended_path(temp)).write_text(
+                json.dumps(current, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            json.loads(Path(extended_path(temp)).read_text(encoding="utf-8"))
+            os.replace(extended_path(temp), extended_path(state_path))
+        finally:
+            if os.path.exists(extended_path(temp)):
+                os.unlink(extended_path(temp))
+        self.summary["project_registrations_merged"] = len(
+            self._append_unique([], saved_additions)
+        )
+        self.log(f"Codex 项目登记已合并：{self.summary['project_registrations_merged']} 项")
+        return backup_path if existed else None, existed
+
     def _preserve_conflict(self, archive, decision):
         conflict_root = self.codex_root / "reconciliation_conflicts" / decision.thread_id
         conflict_name = f"backup-{self.run_stamp}-{Path(decision.backup_member).name}"
@@ -453,17 +802,24 @@ class ProjectSessionReconciler:
     def _selected_backup_rows(self):
         chosen = {}
         for decision in self.decisions:
-            if decision.action not in {"restore_session_missing", "restore_session_backup_append", "keep_session_same"}:
-                continue
-            row = self.backup_rows.get(decision.thread_id)
+            backup_row = self.backup_rows.get(decision.thread_id)
+            local_row = self.local_rows.get(decision.thread_id)
+            if decision.action in {"restore_session_missing", "restore_session_backup_append"}:
+                row = backup_row
+            else:
+                row = local_row or backup_row
             if not row:
                 continue
-            if decision.action == "keep_session_same":
-                local_row = self.local_rows.get(decision.thread_id)
-                if self._updated_at_ms(local_row) > self._updated_at_ms(row):
-                    continue
             rewritten = dict(row)
-            rewritten["cwd"] = self.map_project_path(row.get("cwd", ""))
+            if local_row:
+                for field in ("title", "description", "archived", "archived_at"):
+                    if field in local_row and local_row.get(field) is not None:
+                        rewritten[field] = local_row.get(field)
+            rewritten["cwd"] = (
+                decision.project_path
+                if decision.project_path != UNASSOCIATED_PROJECT
+                else self.map_project_path(row.get("cwd", ""))
+            )
             rewritten["rollout_path"] = str(Path(decision.local_path))
             chosen[decision.thread_id] = rewritten
         return chosen
@@ -565,8 +921,11 @@ class ProjectSessionReconciler:
                 self._validate_database_compatibility(backup_db)
 
                 file_rollbacks = []
+                rollback_targets = set()
                 conflict_files = []
                 database_was_missing = self.local_db_path is None
+                state_rollback = None
+                state_existed = False
                 try:
                     for decision in self.decisions:
                         self.check_cancelled()
@@ -575,12 +934,31 @@ class ProjectSessionReconciler:
                             existed = target.exists()
                             safety_copy = self._backup_existing_session(decision)
                             file_rollbacks.append((target, safety_copy, existed))
+                            rollback_targets.add(local_path_key(target))
                             self._restore_session_file(archive, decision)
                             self.log(f"[{decision.action}] {decision.thread_id} -> {decision.local_path}")
                         elif decision.action == "preserve_session_conflict":
                             conflict_files.append(self._preserve_conflict(archive, decision))
                             self.log(f"[SESSION_CONFLICT] {decision.thread_id}：保留本机，另存备份分支")
 
+                    for decision in self.decisions:
+                        if decision.project_path == UNASSOCIATED_PROJECT:
+                            continue
+                        target = Path(decision.local_path)
+                        if not target.exists():
+                            continue
+                        target_key = local_path_key(target)
+                        if target_key not in rollback_targets:
+                            safety_copy = self._backup_existing_session(decision)
+                            file_rollbacks.append((target, safety_copy, True))
+                            rollback_targets.add(target_key)
+                        if self._rewrite_session_metadata(target, decision.project_path):
+                            self.log(
+                                f"[SESSION_PROJECT] {decision.thread_id} -> {decision.project_path} "
+                                f"({decision.association_reason})"
+                            )
+
+                    state_rollback, state_existed = self._merge_global_state()
                     self._merge_database(backup_db)
                 except Exception:
                     for target, safety_copy, existed in reversed(file_rollbacks):
@@ -591,6 +969,10 @@ class ProjectSessionReconciler:
                     for path in conflict_files:
                         if path and os.path.exists(extended_path(path)):
                             os.unlink(extended_path(path))
+                    if state_existed and state_rollback and state_rollback.exists():
+                        shutil.copy2(extended_path(state_rollback), extended_path(self.local_global_state_path))
+                    elif not state_existed and self.local_global_state_path.exists():
+                        os.unlink(extended_path(self.local_global_state_path))
                     if database_was_missing and self.local_db_path and os.path.exists(extended_path(self.local_db_path)):
                         os.unlink(extended_path(self.local_db_path))
                         self.local_db_path = None
